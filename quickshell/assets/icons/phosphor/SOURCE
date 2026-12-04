@@ -1,0 +1,5 @@
+Phosphor Icons core
+https://github.com/phosphor-icons/core
+tag: v2.0.8
+commit: d42782b2abe747d904b971ccab48b182a1455f86
+paths: assets/regular/<name>.svg, assets/fill/<name>-fill.svg
