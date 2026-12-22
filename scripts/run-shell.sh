@@ -80,7 +80,12 @@ while :; do
 		exec 9>&-
 		# If the locked marker exists it stays: the compositor keeps the session locked.
 		if [ "$dev" -eq 1 ]; then
-			"$script_dir/stable.sh" || true
+			if [ "${HYPRQS_NESTED:-}" = 1 ]; then
+				# stable.sh finds shells across sessions and could stop the real dev shell.
+				echo "run-shell: nested session, skipping stable recovery" >&2
+			else
+				"$script_dir/stable.sh" || true
+			fi
 		fi
 		if command -v notify-send >/dev/null 2>&1; then
 			notify-send "hyprqs" "Shell keeps crashing, supervisor gave up" || true

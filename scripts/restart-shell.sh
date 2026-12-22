@@ -57,6 +57,21 @@ else
 		}')
 fi
 
+# A nested session must only kill its own instance, not the one of the outer session.
+if [ "${HYPRQS_NESTED:-}" = 1 ]; then
+	sig=${HYPRLAND_INSTANCE_SIGNATURE:-}
+	own=""
+	if [ -n "$sig" ]; then
+		for pid in $pids; do
+			# environ is NUL separated; unreadable entries are skipped.
+			if grep -qzxF -e "HYPRLAND_INSTANCE_SIGNATURE=$sig" "/proc/$pid/environ" 2>/dev/null; then
+				own="$own $pid"
+			fi
+		done
+	fi
+	pids=${own# }
+fi
+
 if [ -z "$pids" ]; then
 	echo "restart-shell: no running instance for $path (root hash $roothash)" >&2
 	exit 1
