@@ -44,13 +44,17 @@ if [ -d "$HOME/.local/share/hyprqs/stable" ]; then
 	stable_root=$(cd -P "$HOME/.local/share/hyprqs/stable" && pwd -P)
 fi
 
+# Set when the dev checkout is also the stable checkout.
+same_root=""
+[ "$stable_root" != "$root" ] || same_root=$root
+
 roothash() {
 	printf '%s' "$1" | sha256sum | cut -c1-12
 }
 
 run() {
 	if [ "$dry" -eq 1 ]; then
-		echo "dry-run: $*"
+		printf '%s\n' "dry-run: $*"
 	else
 		"$@"
 	fi
@@ -59,7 +63,7 @@ run() {
 # Run a command detached from this script, its terminal and its session.
 spawn() {
 	if [ "$dry" -eq 1 ]; then
-		echo "dry-run: start $* (daemonized)"
+		printf '%s\n' "dry-run: start $* (daemonized)"
 	elif command -v setsid >/dev/null 2>&1; then
 		setsid -f "$@" </dev/null >/dev/null 2>&1
 	else
@@ -77,7 +81,8 @@ pids_of() {
 	else
 		# Fallback: join all lines, one object per line, then pull config_path and pid.
 		# Assumes flat objects; a path containing { is split apart and skipped (fail safe).
-		printf '%s' "$list" | tr '\n\r' '  ' | tr '{' '\n' | awk -v p="$1" '
+		printf '%s' "$list" | tr '\n\r' '  ' | tr '{' '\n' | HYPRQS_PATH="$1" awk '
+			BEGIN { p = ENVIRON["HYPRQS_PATH"] }
 			{
 				cp = $0
 				if (!sub(/.*"config_path"[[:space:]]*:[[:space:]]*"/, "", cp)) next
@@ -86,9 +91,10 @@ pids_of() {
 				# the entry bad so it is skipped, never acted on with a wrong path.
 				s = ""
 				bad = 0
+				closed = 0
 				for (i = 1; i <= length(cp); i++) {
 					c = substr(cp, i, 1)
-					if (c == "\"") break
+					if (c == "\"") { closed = 1; break }
 					if (c == "\\") {
 						i++
 						c = substr(cp, i, 1)
@@ -96,7 +102,8 @@ pids_of() {
 					}
 					s = s c
 				}
-				if (s ~ /[[:cntrl:]]/) bad = 1
+				# No closing quote: the path was cut at a { and must not be used.
+				if (s ~ /[[:cntrl:]]/ || !closed) bad = 1
 				if (bad) {
 					print "stable: skipping an instance whose path has unsupported escapes" | "cat 1>&2"
 					next
@@ -112,8 +119,8 @@ pids_of() {
 
 kill_path() {
 	for pid in $(pids_of "$1"); do
-		echo "stable: stopping $1 (pid $pid)"
-		run "$qs" kill --pid "$pid" || echo "stable: could not stop pid $pid" >&2
+		printf '%s\n' "stable: stopping $1 (pid $pid)"
+		run "$qs" kill --pid "$pid" || printf '%s\n' "stable: could not stop pid $pid" >&2
 	done
 }
 
@@ -123,31 +130,77 @@ stop_dev() {
 	kill_path "$dev_path"
 }
 
+# Quote a path for a copyable command line, only where needed.
+shq() {
+	case "$1" in
+	*[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+# $1: config path of a shell that could not be restored.
+by_hand() {
+	printf '%s\n' "stable: not restored: $1; start it by hand with: $(shq "$qs") -p $(shq "$1") -d" >&2
+}
+launchable() {
+	[ -x "$1/scripts/run-shell.sh" ] && sh -n "$1/scripts/run-shell.sh"
+}
+# run-shell.sh opens its lock for writing.
+lock_usable() {
+	[ ! -e "$1" ] || { [ -f "$1" ] && [ -w "$1" ]; }
+}
 # Bring back a hyprqs root under its run-shell.sh supervisor.
+# Sets launched=1 only when a new supervisor was started.
 start_root() {
 	r=$1
+	launched=0
 	h=$(roothash "$r")
 	lock="$runtime/run-shell-$h.lock"
 	if [ "$dry" -eq 1 ]; then
-		echo "dry-run: wait up to 5 s for $lock, remove $runtime/stop-$h"
-		echo "dry-run: start $r/scripts/run-shell.sh --root $r (daemonized)"
+		printf '%s\n' "dry-run: wait up to 5 s for $lock, remove $runtime/stop-$h"
+		if ! launchable "$r"; then
+			printf '%s\n' "stable: could not start $r" >&2
+			return 1
+		fi
+		printf '%s\n' "dry-run: start sh $r/scripts/run-shell.sh --root $r (daemonized)"
+		launched=1
 		return 0
 	fi
 	# Bounded wait for the old loop to release its lock (flock blocks, no polling).
-	if [ -e "$lock" ] && ! flock -w 5 "$lock" true 2>/dev/null; then
+	# Exit code 75 means the wait timed out; anything else is an error.
+	held=0
+	if ! lock_usable "$lock"; then
+		held=1
+	elif [ -e "$lock" ]; then
+		flock -E 75 -w 5 "$lock" true </dev/null 2>/dev/null || held=$?
+	fi
+	if [ "$held" -ne 0 ] && [ "$held" -ne 75 ]; then
+		printf '%s\n' "stable: cannot use lock $lock; $r not started" >&2
+		return 1
+	fi
+	if [ "$held" -eq 75 ]; then
 		# Loop still alive: without the stop flag it restarts the shell itself.
-		rm -f "$runtime/stop-$h"
-		echo "stable: run-shell loop for $r still running, it restarts the shell"
+		rm -f "$runtime/stop-$h" || return 1
+		if [ "$r" = "$same_root" ]; then
+			printf '%s\n' "stable: run-shell loop for $r still running after 5 s, it restarts the shell; still in dev mode" >&2
+			exit 1
+		fi
+		printf '%s\n' "stable: run-shell loop for $r still running, it restarts the shell"
 		return 0
 	fi
-	rm -f "$runtime/stop-$h"
-	spawn "$r/scripts/run-shell.sh" --root "$r"
-	echo "stable: started $r"
+	# Callers use this function in OR-lists, where set -e is off.
+	rm -f "$runtime/stop-$h" || return 1
+	# The detached start does not report a broken script, so check it first.
+	if ! launchable "$r" || ! spawn sh "$r/scripts/run-shell.sh" --root "$r"; then
+		printf '%s\n' "stable: could not start $r" >&2
+		return 1
+	fi
+	launched=1
+	printf '%s\n' "stable: started $r"
 }
 
 if [ "$restart" -eq 1 ]; then
 	if [ -z "$stable_root" ]; then
-		echo "stable: no stable checkout at \$HOME/.local/share/hyprqs/stable" >&2
+		printf '%s\n' "stable: no stable checkout at \$HOME/.local/share/hyprqs/stable" >&2
 		exit 1
 	fi
 	pids=$(pids_of "$stable_root/quickshell/shell.qml")
@@ -158,19 +211,6 @@ if [ "$restart" -eq 1 ]; then
 	for pid in $pids; do
 		run "$qs" kill --pid "$pid"
 	done
-	exit 0
-fi
-
-if [ ! -e "$record" ]; then
-	if [ -z "$stable_root" ]; then
-		echo "stable: nothing suspended and no stable checkout at \$HOME/.local/share/hyprqs/stable; dev shell left running" >&2
-		exit 1
-	fi
-	[ "$dry" -eq 1 ] || mkdir -p "$runtime"
-	if [ "$stable_root" != "$root" ]; then
-		stop_dev
-	fi
-	start_root "$stable_root"
 	exit 0
 fi
 
@@ -190,29 +230,142 @@ read_record() {
 # A record that cannot be read in full keeps the user's shells suspended but
 # recoverable: stop here, before dev is stopped, and keep suspended.json.
 bad_record() {
-	echo "stable: cannot read $record; dev shell left running, record kept" >&2
-	echo "stable: to fall back to the stable checkout, remove $record and run stable.sh again" >&2
+	printf '%s\n' "stable: cannot read $record; dev shell left running, record kept" >&2
+	printf '%s\n' "stable: to fall back to the stable checkout, remove $record and run stable.sh again" >&2
 	exit 1
 }
-[ -r "$record" ] || bad_record
-entries=$(read_record) || bad_record
-want=$(grep -o '{"path":' "$record" | wc -l) || bad_record
-got=$(printf '%s\n' "$entries" | grep -c . || true)
-[ "$want" -eq "$got" ] || bad_record
+# True only for one object with an empty instances array, never for a record
+# that merely yields no rows.
+empty_record() {
+	if [ "$have_jq" -eq 1 ]; then
+		jq -e -s 'length == 1 and (.[0] | type == "object" and .instances == [])' \
+			"$record" >/dev/null 2>&1
+	else
+		awk '
+			{ s = s $0 "\n" }
+			END {
+				w = "[ \t\r\n]*"
+				exit !(s ~ ("^" w "[{]" w "\"instances\"" w ":" w "[[]" w "[]]" w "[}]" w "$"))
+			}' "$record"
+	fi
+}
 
-stop_dev
+# True only for a complete nonempty record; without jq, only in the writer's form.
+valid_record() {
+	if [ "$have_jq" -eq 1 ]; then
+		jq -e -s 'length == 1 and (.[0] | type == "object" and (.instances | type == "array")
+			and all(.instances[]; type == "object"
+				and (.path | type == "string" and . != "")
+				and (.pid | type == "number" and . > 0 and . == floor)
+				and (.root | type == "string" or . == null)
+				and all(.path, (.root // ""); explode | all(. >= 32 and . != 127))))' "$record" >/dev/null 2>&1
+	else
+		awk '
+			NR == 1 { if ($0 != "{\"instances\":[") bad = 1; next }
+			closed { bad = 1; next }
+			$0 == "]}" { if (!n || comma) bad = 1; closed = 1; next }
+			{
+				if ($0 !~ /^[{]"path":"([^"\\[:cntrl:]]|\\["\\])+","pid":[1-9][0-9]*,"root":("([^"\\[:cntrl:]]|\\["\\])*"|null)[}],?$/) bad = 1
+				if (n && !comma) bad = 1
+				comma = /,$/
+				n++
+			}
+			END { exit !(closed && !bad) }' "$record"
+	fi
+}
 
+# A missing record and a valid empty one both leave entries empty.
+entries=""
+if [ -e "$record" ]; then
+	[ -r "$record" ] || bad_record
+	if ! empty_record; then
+		valid_record || bad_record
+		entries=$(read_record) || bad_record
+		want=$(grep -o '{"path":' "$record" | wc -l) || bad_record
+		got=$(printf '%s\n' "$entries" | grep -c . || true)
+		[ "$got" -gt 0 ] && [ "$want" -eq "$got" ] || bad_record
+	fi
+fi
+
+if [ -z "$entries" ] && [ -z "$stable_root" ]; then
+	printf '%s\n' "stable: nothing suspended and no stable checkout at \$HOME/.local/share/hyprqs/stable; dev shell left running" >&2
+	exit 1
+fi
+# The stable checkout must be startable before dev is stopped.
+if { [ -n "$same_root" ] || [ -z "$entries" ]; } && ! launchable "$stable_root"; then
+	printf '%s\n' "stable: $stable_root/scripts/run-shell.sh is not executable or has a syntax error; dev shell left running" >&2
+	exit 1
+fi
+if [ -n "$same_root" ] || [ -z "$entries" ]; then
+	h=$(roothash "$stable_root")
+	if [ -d "$runtime/stop-$h" ] || { [ -e "$runtime" ] && [ ! -w "$runtime" ]; } || ! lock_usable "$runtime/run-shell-$h.lock"; then
+		printf '%s\n' "stable: cannot use the stop flag or lock of $stable_root in $runtime; dev shell left running" >&2
+		exit 1
+	fi
+fi
+[ "$dry" -eq 1 ] || mkdir -p "$runtime"
+
+# Remove the dev stop flag on INT, TERM or early exit.
+flag=""
+cleanup_flag() {
+	[ -z "$flag" ] || rm -f "$flag"
+}
+
+if [ -n "$same_root" ]; then
+	# Dev and stable are one checkout: restart it without --dev, before any restore.
+	if [ "$dry" -eq 0 ]; then
+		flag="$runtime/stop-$(roothash "$root")"
+		trap cleanup_flag EXIT
+		trap 'exit 130' INT
+		trap 'exit 143' TERM
+	fi
+	stop_dev
+	start_root "$same_root" || {
+		by_hand "$same_root/quickshell/shell.qml"
+		exit 1
+	}
+	flag=""
+else
+	stop_dev
+fi
+
+if [ -z "$entries" ]; then
+	[ -n "$same_root" ] || start_root "$stable_root" || {
+		by_hand "$stable_root/quickshell/shell.qml"
+		exit 1
+	}
+	if [ -e "$record" ] && [ "$launched" -eq 1 ]; then
+		run rm -f "$record"
+	fi
+	exit 0
+fi
+# The record goes if at least one shell is back (a restarted stable root counts).
+started=0
+[ -z "$same_root" ] || started=1
 while IFS="$tab" read -r path r; do
 	[ -n "$path" ] || continue
 	if [ -n "$r" ] && [ "$path" = "$r/quickshell/shell.qml" ] && [ -f "$r/scripts/run-shell.sh" ]; then
-		start_root "$r"
+		[ "$r" != "$same_root" ] || continue
+		if start_root "$r"; then
+			started=1
+		else
+			by_hand "$path"
+		fi
+	elif [ -n "$r" ] && ! run rm -f "$runtime/stop-$(roothash "$r")"; then
+		by_hand "$path"
 	else
-		[ -z "$r" ] || run rm -f "$runtime/stop-$(roothash "$r")"
-		echo "stable: relaunching $path"
-		run "$qs" -p "$path" -d || echo "stable: could not start $path" >&2
+		printf '%s\n' "stable: relaunching $path"
+		if run "$qs" -p "$path" -d </dev/null; then
+			started=1
+		else
+			by_hand "$path"
+		fi
 	fi
 done <<EOF
 $entries
 EOF
-
+if [ "$started" -eq 0 ]; then
+	printf '%s\n' "stable: no shell could be started; record kept: $record" >&2
+	exit 1
+fi
 run rm -f "$record"

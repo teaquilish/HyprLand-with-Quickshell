@@ -57,9 +57,10 @@ list_instances() {
 				# the entry bad so it is skipped, never acted on with a wrong path.
 				s = ""
 				bad = 0
+				closed = 0
 				for (i = 1; i <= length(cp); i++) {
 					c = substr(cp, i, 1)
-					if (c == "\"") break
+					if (c == "\"") { closed = 1; break }
 					if (c == "\\") {
 						i++
 						c = substr(cp, i, 1)
@@ -67,10 +68,13 @@ list_instances() {
 					}
 					s = s c
 				}
-				if (s ~ /[[:cntrl:]]/) bad = 1
+				# No closing quote: the path was cut at a { and must not be used.
+				if (s ~ /[[:cntrl:]]/ || !closed) bad = 1
 				pid = $0
-				if (!sub(/.*"pid"[[:space:]]*:[[:space:]]*/, "", pid)) next
+				if (!sub(/.*"pid"[[:space:]]*:[[:space:]]*/, "", pid)) pid = ""
 				sub(/[^0-9].*/, "", pid)
+				# A cut entry may have its pid behind the cut; still warn.
+				if (pid == "" && !closed) pid = "?"
 				if (pid == "") next
 				# "!" marks an entry the caller skips with a warning.
 				if (bad) printf "!\t%s\n", pid
@@ -94,9 +98,17 @@ json_str() {
 	printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 }
 
+# Quote a path for a copyable command line, only where needed.
+shq() {
+	case "$1" in
+	*[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
 run() {
 	if [ "$dry" -eq 1 ]; then
-		echo "dry-run: $*"
+		printf '%s\n' "dry-run: $*"
 	else
 		"$@"
 	fi
@@ -120,7 +132,7 @@ nl='
 while IFS="$tab" read -r pid path; do
 	[ -n "$pid" ] || continue
 	if [ "$pid" = "!" ]; then
-		echo "dev: skipping instance pid $path: path has control characters or unsupported escapes; left running" >&2
+		printf '%s\n' "dev: skipping instance pid $path: path has control characters or unsupported escapes; left running" >&2
 		continue
 	fi
 	[ "$path" = "$dev_path" ] && continue
@@ -136,9 +148,12 @@ fi
 if [ -e "$record" ]; then
 	# A second dev.sh keeps the original record; only recorded instances
 	# (same pid and same path) are suspended.
-	echo "dev: keeping existing $record"
+	printf '%s\n' "dev: keeping existing $record"
 	if command -v jq >/dev/null 2>&1; then
-		recorded=$(jq -r '.instances[]? | "\(.pid)\t\(.path)"' "$record" 2>/dev/null) || recorded=""
+		recorded=$(jq -r '.instances[]? | objects
+			| select((.pid | type == "number") and (.path | type == "string")
+				and (.path | explode | all(. >= 32 and . != 127)))
+			| "\(.pid)\t\(.path)"' "$record" 2>/dev/null) || recorded=""
 	else
 		# dev.sh writes one instance object per line; \\ goes through a placeholder.
 		ph=$(printf '\001')
@@ -150,6 +165,8 @@ if [ -e "$record" ]; then
 		[ -n "$pid" ] || continue
 		if printf '%s\n' "$recorded" | grep -Fxq -- "$pid$tab$path"; then
 			kept="$kept$pid$tab$path$nl"
+		else
+			printf 'not suspended: %s (pid %s); stop with: qs kill --pid %s\n' "$path" "$pid" "$pid" >&2
 		fi
 	done <<EOF
 $others
@@ -175,13 +192,13 @@ EOF
 	json="{\"instances\":[$body
 ]}"
 	if [ "$dry" -eq 1 ]; then
-		echo "dry-run: write $record:"
+		printf '%s\n' "dry-run: write $record:"
 		printf '%s\n' "$json"
 	else
 		tmp=$(mktemp "$runtime/suspended.json.XXXXXX")
 		printf '%s\n' "$json" >"$tmp"
 		mv -f "$tmp" "$record"
-		echo "dev: recorded suspended instances in $record"
+		printf '%s\n' "dev: recorded suspended instances in $record"
 	fi
 fi
 
@@ -198,8 +215,8 @@ EOF
 
 while IFS="$tab" read -r pid path; do
 	[ -n "$pid" ] || continue
-	echo "dev: suspending $path (pid $pid)"
-	run "$qs" kill --pid "$pid" || echo "dev: could not stop pid $pid" >&2
+	printf '%s\n' "dev: suspending $path (pid $pid)"
+	run "$qs" kill --pid "$pid" </dev/null || printf '%s\n' "dev: could not stop pid $pid" >&2
 done <<EOF
 $others
 EOF
@@ -207,16 +224,10 @@ EOF
 run rm -f "$runtime/stop-$(roothash "$root")"
 
 if [ "$dry" -eq 1 ]; then
-	echo "dry-run: start $script_dir/run-shell.sh --dev --root $root (daemonized)"
+	printf '%s\n' "dry-run: start $script_dir/run-shell.sh --dev --root $root (daemonized)"
 else
 	spawn "$script_dir/run-shell.sh" --dev --root "$root"
-	echo "dev: started $root"
+	printf '%s\n' "dev: started $root"
 fi
 
-# One look, no polling: the pid is known only if the dev shell already runs.
-dev_pid=$(list_instances | awk -F "$tab" -v p="$dev_path" '$2 == p { print $1; exit }')
-if [ -n "$dev_pid" ]; then
-	echo "log: $qs log --pid $dev_pid"
-else
-	echo "log: $qs log --pid <pid>   (pid from: $qs list -a)"
-fi
+printf 'log: qs log -p %s\n' "$(shq "$dev_path")"

@@ -71,7 +71,8 @@ log_filter() {
 	_esc=$(printf '\033')
 	_found=$(sed "s/${_esc}\[[0-9;]*m//g" |
 		grep -E '(^|[[:space:]])(WARN|ERROR)([[:space:]:]|$)' |
-		awk -v root="$_root/" '
+		HYPRQS_LOG_ROOT="$_root/" awk '
+			BEGIN { root = ENVIRON["HYPRQS_LOG_ROOT"] }
 			index($0, root) { print; next }
 			/@[^[:space:]]*\.qml\[/ { print; next }
 			/(^|[[:space:]])(WARN|ERROR)[[:space:]]+qml:/ { print }
@@ -163,6 +164,26 @@ make_lint_copy() {
 	done
 }
 
+# $1: resolved shell dir. Symlinked QML, JS or folders would be left out of the
+# lint copy, so they are rejected (exit 2). Links are not followed; runs once.
+_scanned=0
+check_links() {
+	[ "$_scanned" -eq 0 ] || return 0
+	_links=$(find "$1" -type l -exec sh -c '
+		for p do
+			case $p in
+			*.qml | *.js) ;;
+			*) [ -d "$p" ] || continue ;;
+			esac
+			printf "%s: symlinked QML/JS not supported (shell ID changes, NOTES 4.3)\n" "$p"
+		done' sh {} +) || exit 2
+	if [ -n "$_links" ]; then
+		printf '%s\n' "$_links" >&2
+		exit 2
+	fi
+	_scanned=1
+}
+
 _tmp=
 cleanup() {
 	if [ -n "$_tmp" ]; then
@@ -174,6 +195,7 @@ cleanup() {
 cmd_qml() {
 	[ "$#" -gt 0 ] || usage
 	_sd=$(shell_dir)
+	check_links "$_sd"
 	if ! _lint=$(find_qmllint); then
 		cat >&2 <<'EOF'
 check.sh: no Qt 6 qmllint found (tried qmllint6, qmllint-qt6,
@@ -260,6 +282,7 @@ cmd_log() {
 cmd_all() {
 	[ "$#" -eq 0 ] || usage
 	_sd=$(shell_dir)
+	check_links "$_sd"
 	_list=$(find "$_sd" -type f -name '*.qml' | LC_ALL=C sort)
 	if [ -z "$_list" ]; then
 		printf 'check.sh: no .qml files under %s\n' "$_sd" >&2
