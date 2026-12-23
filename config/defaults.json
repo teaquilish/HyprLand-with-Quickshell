@@ -1,0 +1,64 @@
+{
+  "apps": {
+    "terminal": "kitty",
+    "browser": "firefox",
+    "fileManager": "nautilus",
+    "editor": ""
+  },
+  "look": {
+    "accent": "blue",
+    "fontUi": "Inter",
+    "fontMono": "JetBrainsMono Nerd Font",
+    "iconSet": "phosphor",
+    "glass": 0.6,
+    "reducedMotion": false
+  },
+  "location": {
+    "city": "",
+    "lat": null,
+    "lon": null,
+    "ipFallback": false
+  },
+  "units": {
+    "clock24h": true,
+    "metric": true,
+    "weekStartMonday": true
+  },
+  "weather": {
+    "enabled": true
+  },
+  "idle": {
+    "lockAfterSec": 600,
+    "dpmsAfterSec": 900
+  },
+  "wallpaper": {
+    "path": "",
+    "dir": "",
+    "mode": "fill"
+  },
+  "monitors": {},
+  "gpu": {
+    "primary": ""
+  },
+  "bar": {
+    "autoHide": false
+  },
+  "notifications": {
+    "persist": false
+  },
+  "screenshot": {
+    "dir": ""
+  },
+  "overview": {
+    "liveThumbs": false
+  },
+  "input": {
+    "kbLayout": "",
+    "kbVariant": "",
+    "kbOptions": "",
+    "followMouse": 1,
+    "sensitivity": 0,
+    "repeatRate": 25,
+    "repeatDelay": 600
+  }
+}
