@@ -42,6 +42,8 @@ nl='
 '
 # Written by the user: how to start their own (not hyprqs) shell again.
 restore="${XDG_CONFIG_HOME:-$HOME/.config}/hyprqs/restore-shell"
+# Holds the time the restore file was last started.
+marker="$runtime/restore-started"
 
 stable_root=""
 if [ -d "$HOME/.local/share/hyprqs/stable" ]; then
@@ -75,83 +77,137 @@ spawn() {
 	fi
 }
 
-# Sets $list; fails if qs did not say what is running.
+# Without jq: print "pid<TAB>path" per row of a qs list reply. Fails on anything
+# it cannot read in full, and on a path with { or an unsupported escape.
+parse_rows() {
+	printf '%s' "$1" | awk '
+		function ws() { while (substr(s, i, 1) ~ /^[ \t\r\n]$/) i++ }
+		function next_char() { ws(); return substr(s, i++, 1) }
+		function str(   r, c) {
+			if (next_char() != "\"") exit 1
+			r = ""
+			bad = 0
+			while (i <= length(s)) {
+				c = substr(s, i++, 1)
+				if (c == "\"") return r
+				if (c == "\\") {
+					c = substr(s, i++, 1)
+					if (c != "\\" && c != "\"" && c != "/") bad = 1
+				}
+				if (c == "{" || c ~ /[[:cntrl:]]/) bad = 1
+				r = r c
+			}
+			exit 1
+		}
+		{ s = s (NR > 1 ? "\n" : "") $0 }
+		END {
+			i = 1
+			if (next_char() != "[") exit 1
+			ws()
+			more = 1
+			if (substr(s, i, 1) == "]") { i++; more = 0 }
+			while (more) {
+				if (next_char() != "{") exit 1
+				path = ""
+				pid = ""
+				do {
+					k = str()
+					if (bad) exit 1
+					if (next_char() != ":") exit 1
+					ws()
+					if (substr(s, i, 1) == "\"") {
+						v = str()
+						if (k == "config_path") path = bad ? "" : v
+						if (k == "pid") pid = ""
+					} else {
+						if (!match(substr(s, i), /^(-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?|true|false|null)/)) exit 1
+						v = substr(s, i, RLENGTH)
+						i += RLENGTH
+						if (k == "config_path") path = ""
+						if (k == "pid") pid = v
+					}
+					c = next_char()
+				} while (c == ",")
+				if (c != "}" || path == "" || pid !~ /^[1-9][0-9]*$/) exit 1
+				out = out pid "\t" path "\n"
+				c = next_char()
+				if (c == "]") more = 0
+				else if (c != ",") exit 1
+			}
+			ws()
+			if (i <= length(s)) exit 1
+			printf "%s", out
+		}'
+}
+
+# Sets $list (and $rows without jq). Fails if qs did not say what is running or
+# any row cannot be read.
 query_list() {
+	rows=""
 	# -a: without it qs only lists instances of the default config.
 	list=$("$qs" list -a -j </dev/null 2>/dev/null) || { list=""; return 1; }
 	t=${list#"${list%%[![:space:]]*}"}
 	t=${t%"${t##*[![:space:]]}"}
-	[ "$t" != "No running instances." ] || return 0
+	if [ "$t" = "No running instances." ]; then
+		list="[]"
+		return 0
+	fi
 	if [ "$have_jq" -eq 1 ]; then
-		printf '%s' "$t" | jq -e -s 'length == 1 and (.[0] | type == "array")' >/dev/null 2>&1
+		printf '%s' "$t" | jq -e -s 'length == 1 and (.[0] | type == "array" and all(.[]; type == "object"
+			and (.config_path | type == "string" and . != "")
+			and (.pid | type == "number" and . > 0 and . == floor)))' >/dev/null 2>&1 || { list=""; return 1; }
 	else
-		case $t in
-		"["*"]") return 0 ;;
-		*) return 1 ;;
-		esac
+		rows=$(parse_rows "$t") || { list=""; rows=""; return 1; }
 	fi
 }
 
-# Pids in $list with this config path, from qs list metadata only.
+# Pids in the last good query with this config path.
 pids_in() {
 	if [ "$have_jq" -eq 1 ]; then
 		printf '%s' "$list" | jq -r --arg p "$1" \
 			'.[]? | select(.config_path == $p) | .pid' 2>/dev/null || true
 	else
-		# Fallback: join all lines, one object per line, then pull config_path and pid.
-		# Assumes flat objects; a path containing { is split apart and skipped (fail safe).
-		printf '%s' "$list" | tr '\n\r' '  ' | tr '{' '\n' | HYPRQS_PATH="$1" awk '
-			BEGIN { p = ENVIRON["HYPRQS_PATH"] }
-			{
-				cp = $0
-				if (!sub(/.*"config_path"[[:space:]]*:[[:space:]]*"/, "", cp)) next
-				# JSON string up to the first unescaped quote. Only \\, \" and \/ are
-				# decoded; any other escape (\uXXXX, \t, ...) or a control char marks
-				# the entry bad so it is skipped, never acted on with a wrong path.
-				s = ""
-				bad = 0
-				closed = 0
-				for (i = 1; i <= length(cp); i++) {
-					c = substr(cp, i, 1)
-					if (c == "\"") { closed = 1; break }
-					if (c == "\\") {
-						i++
-						c = substr(cp, i, 1)
-						if (c != "\\" && c != "\"" && c != "/") { bad = 1; break }
-					}
-					s = s c
-				}
-				# No closing quote: the path was cut at a { and must not be used.
-				if (s ~ /[[:cntrl:]]/ || !closed) bad = 1
-				if (bad) {
-					print "stable: skipping an instance whose path has unsupported escapes" | "cat 1>&2"
-					next
-				}
-				if (s != p) next
-				pid = $0
-				if (!sub(/.*"pid"[[:space:]]*:[[:space:]]*/, "", pid)) next
-				sub(/[^0-9].*/, "", pid)
-				if (pid != "") print pid
-			}'
+		printf '%s\n' "$rows" | HYPRQS_PATH="$1" awk -F '\t' '$2 == ENVIRON["HYPRQS_PATH"] { print $1 }'
 	fi
 }
 
-pids_of() {
-	query_list || true
-	pids_in "$1"
+# True if pid $1 is in the last good query, or if that cannot be checked:
+# only exit code 1 of jq or grep means it is absent.
+pid_listed() {
+	rc=0
+	if [ "$have_jq" -eq 1 ]; then
+		printf '%s' "$list" | jq -e --argjson p "$1" 'any(.[]; .pid == $p)' >/dev/null 2>&1 || rc=$?
+	else
+		printf '%s\n' "$rows" | grep -q "^$1$tab" || rc=$?
+	fi
+	[ "$rc" -ne 1 ]
 }
 
-kill_path() {
-	for pid in $(pids_of "$1"); do
-		printf '%s\n' "stable: stopping $1 (pid $pid)"
-		run "$qs" kill --pid "$pid" || printf '%s\n' "stable: could not stop pid $pid" >&2
-	done
+# Stop one pid. Fails if it is still listed or the list cannot be read.
+stop_pid() {
+	run "$qs" kill --pid "$1" </dev/null && return 0
+	printf '%s\n' "stable: could not stop pid $1" >&2
+	query_list || return 1
+	! pid_listed "$1"
+}
+
+# The dev shell stays: drop its stop flag and restore nothing.
+keep_dev() {
+	flag_file="$runtime/stop-$(roothash "$root")"
+	[ "$dry" -eq 1 ] || rm -f "$flag_file" 2>/dev/null ||
+		printf '%s\n' "stable: cannot remove stop flag $flag_file" >&2
+	printf '%s\n' "stable: $1; nothing restored" >&2
+	exit 1
 }
 
 # Dev stop flag first, so the dev run-shell loop exits instead of restarting.
 stop_dev() {
 	run touch "$runtime/stop-$(roothash "$root")"
-	kill_path "$dev_path"
+	query_list || keep_dev "cannot list the running shells, dev shell not stopped"
+	for pid in $(pids_in "$dev_path"); do
+		printf '%s\n' "stable: stopping $dev_path (pid $pid)"
+		stop_pid "$pid" || keep_dev "dev shell is still running: $dev_path (pid $pid)"
+	done
 }
 
 # Quote a path for a copyable command line, only where needed.
@@ -240,9 +296,54 @@ EOF
 	return 1
 }
 
+# True if the restore file was started less than 60 s ago. Anything that is not
+# a plain number counts as old.
+restore_recent() {
+	[ -f "$marker" ] && [ -r "$marker" ] || return 1
+	t=$(cat "$marker" 2>/dev/null) || return 1
+	case $t in
+	"" | 0* | *[!0-9]*) return 1 ;;
+	esac
+	[ "${#t}" -le 12 ] || return 1
+	age=$(($(date +%s) - t))
+	[ "$age" -ge 0 ] && [ "$age" -lt 60 ]
+}
+write_marker() {
+	{ [ ! -e "$marker" ] || [ -f "$marker" ]; } && { date +%s >"$marker"; } 2>/dev/null
+}
+clear_marker() {
+	[ "$dry" -eq 1 ] || rm -f "$marker" 2>/dev/null || true
+}
+# Wait up to 10 s for a shell in $foreign. If one appears, sets started=1 and
+# leaves in $missing those still not listed.
+wait_foreign() {
+	# Clock deadline, so slow queries do not stretch the wait.
+	deadline=$(($(date +%s) + 10))
+	while :; do
+		sleep 1
+		[ "$(date +%s)" -lt "$deadline" ] || return 1
+		# A failed query counts as not listed yet.
+		query_list && foreign_listed || continue
+		clear_marker
+		started=1
+		printf '%s\n' "stable: restored with $restore"
+		missing=""
+		while IFS= read -r p; do
+			[ -z "$p" ] || [ -n "$(pids_in "$p")" ] || missing="$missing$p$nl"
+		done <<EOF
+$foreign
+EOF
+		return 0
+	done
+}
+
 # Bring back the foreign shells in $foreign; sets started=1 if one is back.
 restore_foreign() {
-	if ! query_list; then
+	recent=0
+	! restore_recent || recent=1
+	listed=1
+	query_list || listed=0
+	if [ "$listed" -eq 0 ] && [ "$recent" -eq 0 ]; then
 		while IFS= read -r p; do
 			[ -z "$p" ] || printf '%s\n' "stable: not restored: $p; the running shells could not be listed, restore file not run: $restore" >&2
 		done <<EOF
@@ -254,7 +355,7 @@ EOF
 	missing=""
 	while IFS= read -r p; do
 		[ -n "$p" ] || continue
-		if [ -n "$(pids_in "$p")" ]; then
+		if [ "$listed" -eq 1 ] && [ -n "$(pids_in "$p")" ]; then
 			running=1
 			printf '%s\n' "already running: $p"
 		else
@@ -265,29 +366,33 @@ $foreign
 EOF
 	if [ "$running" -eq 1 ]; then
 		# The restore command could double the running ones.
+		clear_marker
 		started=1
-	elif restore_usable && spawn sh "$restore"; then
+	elif [ "$recent" -eq 1 ]; then
 		if [ "$dry" -eq 1 ]; then
+			printf '%s\n' "dry-run: restore started less than 60 s ago, $restore would not be run; wait up to 10 s for the shell"
+			exit 0
+		fi
+		# The record stays, even if another shell was restarted.
+		if ! wait_foreign; then
+			printf '%s\n' "stable: restore already in progress, try again in a minute" >&2
+			exit 1
+		fi
+	elif restore_usable; then
+		if [ "$dry" -eq 1 ]; then
+			spawn sh "$restore"
 			started=1
 			return 0
 		fi
-		# Clock deadline, so slow queries do not stretch the wait.
-		deadline=$(($(date +%s) + 10))
-		while [ "$(date +%s)" -lt "$deadline" ]; do
-			sleep 1
-			if query_list && foreign_listed; then
-				started=1
-				printf '%s\n' "stable: restored with $restore"
-				# Only those still not listed get reported below.
-				missing=""
-				while IFS= read -r p; do
-					[ -z "$p" ] || [ -n "$(pids_in "$p")" ] || missing="$missing$p$nl"
-				done <<EOF
-$foreign
-EOF
-				break
-			fi
-		done
+		if ! write_marker; then
+			printf '%s\n' "stable: cannot write $marker; restore file not run, record kept" >&2
+			exit 1
+		fi
+		if spawn sh "$restore"; then
+			wait_foreign || true
+		else
+			clear_marker
+		fi
 	fi
 	while IFS= read -r p; do
 		[ -z "$p" ] || not_restored "$p"
@@ -301,13 +406,20 @@ if [ "$restart" -eq 1 ]; then
 		printf '%s\n' "stable: no stable checkout at \$HOME/.local/share/hyprqs/stable" >&2
 		exit 1
 	fi
-	pids=$(pids_of "$stable_root/quickshell/shell.qml")
+	if ! query_list; then
+		echo "stable: the running shells could not be listed" >&2
+		exit 1
+	fi
+	pids=$(pids_in "$stable_root/quickshell/shell.qml")
 	if [ -z "$pids" ]; then
 		echo "stable: stable shell is not running" >&2
 		exit 1
 	fi
 	for pid in $pids; do
-		run "$qs" kill --pid "$pid"
+		if ! stop_pid "$pid"; then
+			printf '%s\n' "stable: stable shell is still running (pid $pid)" >&2
+			exit 1
+		fi
 	done
 	exit 0
 fi
@@ -415,6 +527,7 @@ if [ -n "$foreign" ] && ! query_list; then
 	printf '%s\n' "stable: cannot list the running shells; dev shell left running, record kept" >&2
 	exit 1
 fi
+[ -z "$foreign" ] || ! foreign_listed || clear_marker
 if [ -n "$foreign" ] && ! restore_usable && ! foreign_listed; then
 	while IFS= read -r path; do
 		[ -z "$path" ] || printf 'stable: not a hyprqs shell: %s; restore file: %s; put the command that starts this shell in that file\n' "$path" "$restore" >&2
@@ -464,8 +577,17 @@ started=0
 [ -z "$same_root" ] || started=1
 while IFS="$tab" read -r path r; do
 	[ -n "$path" ] && [ -n "$r" ] || continue
-	if [ "$path" = "$r/quickshell/shell.qml" ] && [ -f "$r/scripts/run-shell.sh" ]; then
-		[ "$r" != "$same_root" ] || continue
+	[ "$r" != "$same_root" ] || [ "$path" != "$r/quickshell/shell.qml" ] ||
+		[ ! -f "$r/scripts/run-shell.sh" ] || continue
+	if [ "$r" != "$same_root" ] && [ -n "$(pids_in "$path")" ]; then
+		# It never stopped (seen when dev was stopped): without the flag its
+		# supervisor, if any, keeps it running. Nothing to start.
+		flag_file="$runtime/stop-$(roothash "$r")"
+		run rm -f "$flag_file" 2>/dev/null ||
+			printf '%s\n' "stable: cannot remove stop flag $flag_file; $path will not be restarted if it exits" >&2
+		printf '%s\n' "already running: $path"
+		started=1
+	elif [ "$path" = "$r/quickshell/shell.qml" ] && [ -f "$r/scripts/run-shell.sh" ]; then
 		if start_root "$r"; then
 			started=1
 		else

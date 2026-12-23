@@ -27,6 +27,13 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 	echo "dev: XDG_RUNTIME_DIR is not set" >&2
 	exit 1
 fi
+# The dev shell must be startable before anything is changed.
+launcher="$script_dir/run-shell.sh"
+if [ ! -f "$launcher" ] || [ ! -x "$launcher" ] || ! sh -n "$launcher"; then
+	printf '%s\n' "dev: $launcher is not executable or has a syntax error; nothing changed" >&2
+	exit 1
+fi
+
 runtime="$XDG_RUNTIME_DIR/hyprqs/${HYPRLAND_INSTANCE_SIGNATURE:-default}"
 record="$runtime/suspended.json"
 qs=${QS_BIN:-qs}
@@ -90,6 +97,89 @@ list_instances() {
 	fi
 }
 
+# Without jq: print "pid<TAB>path" per row of a qs list reply. Fails on anything
+# it cannot read in full, and on a path with { or an unsupported escape.
+parse_rows() {
+	printf '%s' "$1" | awk '
+		function ws() { while (substr(s, i, 1) ~ /^[ \t\r\n]$/) i++ }
+		function next_char() { ws(); return substr(s, i++, 1) }
+		function str(   r, c) {
+			if (next_char() != "\"") exit 1
+			r = ""
+			bad = 0
+			while (i <= length(s)) {
+				c = substr(s, i++, 1)
+				if (c == "\"") return r
+				if (c == "\\") {
+					c = substr(s, i++, 1)
+					if (c != "\\" && c != "\"" && c != "/") bad = 1
+				}
+				if (c == "{" || c ~ /[[:cntrl:]]/) bad = 1
+				r = r c
+			}
+			exit 1
+		}
+		{ s = s (NR > 1 ? "\n" : "") $0 }
+		END {
+			i = 1
+			if (next_char() != "[") exit 1
+			ws()
+			more = 1
+			if (substr(s, i, 1) == "]") { i++; more = 0 }
+			while (more) {
+				if (next_char() != "{") exit 1
+				path = ""
+				pid = ""
+				do {
+					k = str()
+					if (bad) exit 1
+					if (next_char() != ":") exit 1
+					ws()
+					if (substr(s, i, 1) == "\"") {
+						v = str()
+						if (k == "config_path") path = bad ? "" : v
+						if (k == "pid") pid = ""
+					} else {
+						if (!match(substr(s, i), /^(-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?|true|false|null)/)) exit 1
+						v = substr(s, i, RLENGTH)
+						i += RLENGTH
+						if (k == "config_path") path = ""
+						if (k == "pid") pid = v
+					}
+					c = next_char()
+				} while (c == ",")
+				if (c != "}" || path == "" || pid !~ /^[1-9][0-9]*$/) exit 1
+				out = out pid "\t" path "\n"
+				c = next_char()
+				if (c == "]") more = 0
+				else if (c != ",") exit 1
+			}
+			ws()
+			if (i <= length(s)) exit 1
+			printf "%s", out
+		}'
+}
+
+# True only if a fresh qs list, readable in every row, does not have pid $1.
+pid_gone() {
+	list=$("$qs" list -a -j </dev/null 2>/dev/null) || return 1
+	t=${list#"${list%%[![:space:]]*}"}
+	t=${t%"${t##*[![:space:]]}"}
+	[ "$t" != "No running instances." ] || return 0
+	rc=0
+	if command -v jq >/dev/null 2>&1; then
+		printf '%s' "$t" | jq -e -s 'length == 1 and (.[0] | type == "array" and all(.[]; type == "object"
+			and (.config_path | type == "string" and . != "")
+			and (.pid | type == "number" and . > 0 and . == floor)))' >/dev/null 2>&1 || return 1
+		printf '%s' "$t" | jq -e --argjson p "$1" 'any(.[]; .pid == $p)' >/dev/null 2>&1 || rc=$?
+	else
+		rows=$(parse_rows "$t") || return 1
+		printf '%s\n' "$rows" | grep -q "^$1$tab" || rc=$?
+	fi
+	# Only exit code 1 means absent; anything above it is an error.
+	[ "$rc" -eq 1 ]
+}
+
 # Hyprqs root of a config path, or nothing for any other shell.
 hyprqs_root() {
 	case "$1" in
@@ -136,6 +226,8 @@ instances=$(list_instances)
 others=""
 nl='
 '
+# "pid<TAB>path<TAB>root" per recorded instance; stop flags use these roots.
+recorded_roots=""
 while IFS="$tab" read -r pid path; do
 	[ -n "$pid" ] || continue
 	if [ "$pid" = "!" ]; then
@@ -172,6 +264,14 @@ if [ -e "$record" ]; then
 			| "\(.pid)\t\(.path)"' "$record" 2>/dev/null) || recorded_foreign=""
 	else
 		recorded_foreign=$(sed -n "s/^{\"path\":\"\(.*\)\",\"pid\":\([0-9]*\),\"root\":null}[],]*\$/\2$tab\1/p" "$record" |
+			sed 's/\\\\/'"$ph"'/g; s/\\"/"/g; s/'"$ph"'/\\/g')
+	fi
+	if command -v jq >/dev/null 2>&1; then
+		recorded_roots=$(jq -r '.instances[]? | objects
+			| select((.pid | type == "number") and (.path | type == "string") and (.root | type == "string"))
+			| "\(.pid)\t\(.path)\t\(.root)"' "$record" 2>/dev/null) || recorded_roots=""
+	else
+		recorded_roots=$(sed -n "s/^{\"path\":\"\(.*\)\",\"pid\":\([0-9]*\),\"root\":\"\(.*\)\"}[],]*\$/\2$tab\1$tab\3/p" "$record" |
 			sed 's/\\\\/'"$ph"'/g; s/\\"/"/g; s/'"$ph"'/\\/g')
 	fi
 	kept=""
@@ -221,6 +321,7 @@ if [ "$have_record" -eq 0 ]; then
 		else
 			rj=null
 		fi
+		recorded_roots="$recorded_roots$pid$tab$path$tab$r$nl"
 		body="$body$sep
 {\"path\":$(json_str "$path"),\"pid\":$pid,\"root\":$rj}"
 		sep=","
@@ -240,10 +341,17 @@ EOF
 	fi
 fi
 
+# Recorded root of instance $1 (pid) $2 (path), empty for a shell that is not hyprqs.
+root_of() {
+	printf '%s\n' "$recorded_roots" | HYPRQS_KEY="$1$tab$2$tab" awk '
+		BEGIN { k = ENVIRON["HYPRQS_KEY"] }
+		index($0, k) == 1 { print substr($0, length(k) + 1); exit }'
+}
+
 # Stop flags first, so supervising run-shell loops exit instead of restarting.
 while IFS="$tab" read -r pid path; do
 	[ -n "$pid" ] || continue
-	r=$(hyprqs_root "$path")
+	r=$(root_of "$pid" "$path")
 	[ -n "$r" ] || continue
 	[ "$r" = "$root" ] && continue
 	run touch "$runtime/stop-$(roothash "$r")"
@@ -251,10 +359,29 @@ done <<EOF
 $others
 EOF
 
+# Instances not yet stopped, the current one first.
+left=$others
 while IFS="$tab" read -r pid path; do
 	[ -n "$pid" ] || continue
 	printf '%s\n' "dev: suspending $path (pid $pid)"
-	run "$qs" kill --pid "$pid" </dev/null || printf '%s\n' "dev: could not stop pid $pid" >&2
+	if ! run "$qs" kill --pid "$pid" </dev/null; then
+		printf '%s\n' "dev: could not stop pid $pid" >&2
+		if ! pid_gone "$pid"; then
+			# These keep running, so their supervisors must keep restarting them.
+			while IFS="$tab" read -r p q; do
+				[ -n "$p" ] || continue
+				r=$(root_of "$p" "$q")
+				[ -n "$r" ] || continue
+				flag_file="$runtime/stop-$(roothash "$r")"
+				rm -f "$flag_file" 2>/dev/null || printf '%s\n' "dev: cannot remove stop flag $flag_file" >&2
+			done <<EOT
+$left
+EOT
+			printf '%s\n' "dev: still running or cannot be checked: $path (pid $pid); dev shell not started, record kept; scripts/stable.sh restores the others" >&2
+			exit 1
+		fi
+	fi
+	left=${left#*"$nl"}
 done <<EOF
 $others
 EOF
@@ -262,10 +389,12 @@ EOF
 run rm -f "$runtime/stop-$(roothash "$root")"
 
 if [ "$dry" -eq 1 ]; then
-	printf '%s\n' "dry-run: start $script_dir/run-shell.sh --dev --root $root (daemonized)"
-else
-	spawn "$script_dir/run-shell.sh" --dev --root "$root"
+	printf '%s\n' "dry-run: start sh $launcher --dev --root $root (daemonized)"
+elif spawn sh "$launcher" --dev --root "$root"; then
 	printf '%s\n' "dev: started $root"
+else
+	printf '%s\n' "dev: no dev shell was started; scripts/stable.sh brings the old shell back" >&2
+	exit 1
 fi
 
 printf 'log: qs log -p %s\n' "$(shq "$dev_path")"
