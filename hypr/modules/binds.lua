@@ -32,6 +32,40 @@ local binds = {
     hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }), "Toggle fullscreen" },
   { "SUPER", "mouse_down", "dispatcher", hl.dsp.focus({ workspace = "m+1" }), "Next workspace" },
   { "SUPER", "mouse_up", "dispatcher", hl.dsp.focus({ workspace = "m-1" }), "Previous workspace" },
+  { "SUPER", "L", "global", "lock", "Lock the screen", { locked = true } },
+  { "", "XF86PowerOff", "global", "lock", "Lock the screen with the power button", { locked = true } },
+  { "SUPER", "SPACE", "ipc", { "media", "playPause" }, "Play or pause media", { locked = true } },
+  { "", "XF86AudioPause", "ipc", { "media", "pause" }, "Pause media", { locked = true } },
+  { "", "XF86AudioPlay", "ipc", { "media", "play" }, "Play media", { locked = true } },
+  { "", "XF86AudioPrev", "ipc", { "media", "previous" }, "Previous track", { locked = true } },
+  { "", "XF86AudioNext", "ipc", { "media", "next" }, "Next track", { locked = true } },
+  { "SUPER", "C", "global", "clipboard", "Open clipboard history" },
+  { "SUPER", "D", "global", "launcher", "Open launcher" },
+  { "SUPER", "M", "global", "media", "Open media popup" },
+  { "SUPER", "B", "global", "controlcenter", "Open control center" },
+  { "SUPER", "W", "global", "wallpaper", "Open wallpaper picker" },
+  { "SUPER", "S", "global", "clock", "Open clock and calendar" },
+  { "SUPER", "N", "global", "network", "Open Wi-Fi networks" },
+  { "SUPER", "V", "global", "audio", "Open audio controls" },
+  { "SUPER", "H", "global", "guide", "Show keybind guide" },
+  { "SUPER", "A", "global", "barautohide", "Toggle bar auto-hide" },
+  { "SHIFT + SUPER", "S", "global", "shotarea", "Screenshot an area", { locked = true } },
+  { "SHIFT + SUPER", "C", "global", "shotareaedit", "Screenshot an area and edit", { locked = true } },
+  { "SHIFT + SUPER", "G", "global", "shotfulledit", "Screenshot the screen and edit", { locked = true } },
+  { "", "Print", "global", "shotfull", "Screenshot the screen", { locked = true } },
+  { "SHIFT + SUPER", "R", "global", "recfull", "Record the screen", { locked = true } },
+  { "SHIFT + SUPER", "T", "global", "recarea", "Record an area", { locked = true } },
+  { "SHIFT + SUPER", "X", "global", "recstop", "Stop recording", { locked = true } },
+  { "", "XF86MonBrightnessDown", "ipc", { "brightness", -5 }, "Lower brightness", { locked = true, repeating = true } },
+  { "", "XF86MonBrightnessUp", "ipc", { "brightness", 5 }, "Raise brightness", { locked = true, repeating = true } },
+  { "", "XF86AudioMicMute", "exec", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle", "Toggle microphone mute", { locked = true } },
+  { "", "XF86AudioMute", "exec", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", "Toggle sound mute", { locked = true } },
+  { "", "XF86AudioLowerVolume", "exec", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%-", "Lower volume", { locked = true, repeating = true } },
+  { "", "XF86AudioRaiseVolume", "exec", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+", "Raise volume", { locked = true, repeating = true } },
+  { "SUPER", "TAB", "global", "overview", "Show workspace overview" },
+  { "SUPER", "ESCAPE", "global", "powermenu", "Open power menu" },
+  { "SHIFT + SUPER", "N", "global", "notifications", "Open notification center" },
+  { "SUPER", "COMMA", "global", "settings", "Open settings" },
 }
 
 local directions = {
@@ -67,13 +101,20 @@ local function app_action(name)
   return function() end
 end
 
+-- Fallback calls for popups and the lock; other globals have none.
+local fallback = { lock = { "lock" } }
+for _, name in ipairs({ "clipboard", "launcher", "media", "controlcenter", "wallpaper", "clock",
+  "guide", "overview", "powermenu", "notifications", "settings" }) do
+  fallback[name] = { "toggle", name }
+end
+
 local actions = {
   dispatcher = function(action)
     return action
   end,
   global = function(name)
-    if USE_IPC_FALLBACK then
-      return exec_cmd("toggle", name)
+    if USE_IPC_FALLBACK and fallback[name] then
+      return exec_cmd(table.unpack(fallback[name]))
     end
     return hl.dsp.global("hyprqs:" .. name)
   end,
