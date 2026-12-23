@@ -31,6 +31,13 @@ runtime="$XDG_RUNTIME_DIR/hyprqs/${HYPRLAND_INSTANCE_SIGNATURE:-default}"
 record="$runtime/suspended.json"
 qs=${QS_BIN:-qs}
 tab=$(printf '\t')
+# Written by the user: how to start their own (not hyprqs) shell again.
+restore="${XDG_CONFIG_HOME:-$HOME/.config}/hyprqs/restore-shell"
+
+restore_usable() {
+	# Errors of sh -n can quote the file, so they are dropped.
+	[ -f "$restore" ] && [ -r "$restore" ] && [ -s "$restore" ] && sh -n "$restore" >/dev/null 2>&1
+}
 
 roothash() {
 	printf '%s' "$1" | sha256sum | cut -c1-12
@@ -141,11 +148,9 @@ done <<EOF
 $instances
 EOF
 
-if [ "$dry" -eq 0 ]; then
-	mkdir -p "$runtime"
-fi
-
+have_record=0
 if [ -e "$record" ]; then
+	have_record=1
 	# A second dev.sh keeps the original record; only recorded instances
 	# (same pid and same path) are suspended.
 	printf '%s\n' "dev: keeping existing $record"
@@ -160,6 +165,15 @@ if [ -e "$record" ]; then
 		recorded=$(sed -n "s/^{\"path\":\"\(.*\)\",\"pid\":\([0-9]*\),\"root\":.*\$/\2$tab\1/p" "$record" |
 			sed 's/\\\\/'"$ph"'/g; s/\\"/"/g; s/'"$ph"'/\\/g')
 	fi
+	# Foreign is what the record says (root null), not what the folder holds now.
+	if command -v jq >/dev/null 2>&1; then
+		recorded_foreign=$(jq -r '.instances[]? | objects
+			| select((.pid | type == "number") and (.path | type == "string") and .root == null)
+			| "\(.pid)\t\(.path)"' "$record" 2>/dev/null) || recorded_foreign=""
+	else
+		recorded_foreign=$(sed -n "s/^{\"path\":\"\(.*\)\",\"pid\":\([0-9]*\),\"root\":null}[],]*\$/\2$tab\1/p" "$record" |
+			sed 's/\\\\/'"$ph"'/g; s/\\"/"/g; s/'"$ph"'/\\/g')
+	fi
 	kept=""
 	while IFS="$tab" read -r pid path; do
 		[ -n "$pid" ] || continue
@@ -172,7 +186,31 @@ if [ -e "$record" ]; then
 $others
 EOF
 	others=$kept
-else
+fi
+
+# Refuse before any change if a foreign shell could not be brought back.
+if ! restore_usable; then
+	refused=0
+	while IFS="$tab" read -r pid path; do
+		[ -n "$pid" ] || continue
+		if [ "$have_record" -eq 1 ]; then
+			printf '%s\n' "$recorded_foreign" | grep -Fxq -- "$pid$tab$path" || continue
+		else
+			[ -z "$(hyprqs_root "$path")" ] || continue
+		fi
+		printf 'dev: not a hyprqs shell: %s; restore file: %s; put the command that starts this shell in that file\n' "$path" "$restore" >&2
+		refused=1
+	done <<EOF
+$others
+EOF
+	[ "$refused" -eq 0 ] || exit 1
+fi
+
+if [ "$dry" -eq 0 ]; then
+	mkdir -p "$runtime"
+fi
+
+if [ "$have_record" -eq 0 ]; then
 	body=""
 	sep=""
 	while IFS="$tab" read -r pid path; do

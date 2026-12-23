@@ -38,6 +38,10 @@ qs=${QS_BIN:-qs}
 tab=$(printf '\t')
 have_jq=0
 command -v jq >/dev/null 2>&1 && have_jq=1
+nl='
+'
+# Written by the user: how to start their own (not hyprqs) shell again.
+restore="${XDG_CONFIG_HOME:-$HOME/.config}/hyprqs/restore-shell"
 
 stable_root=""
 if [ -d "$HOME/.local/share/hyprqs/stable" ]; then
@@ -71,10 +75,25 @@ spawn() {
 	fi
 }
 
-# Pids of running instances with this config path, from qs list metadata only.
-pids_of() {
+# Sets $list; fails if qs did not say what is running.
+query_list() {
 	# -a: without it qs only lists instances of the default config.
-	list=$("$qs" list -a -j 2>/dev/null) || list=""
+	list=$("$qs" list -a -j </dev/null 2>/dev/null) || { list=""; return 1; }
+	t=${list#"${list%%[![:space:]]*}"}
+	t=${t%"${t##*[![:space:]]}"}
+	[ "$t" != "No running instances." ] || return 0
+	if [ "$have_jq" -eq 1 ]; then
+		printf '%s' "$t" | jq -e -s 'length == 1 and (.[0] | type == "array")' >/dev/null 2>&1
+	else
+		case $t in
+		"["*"]") return 0 ;;
+		*) return 1 ;;
+		esac
+	fi
+}
+
+# Pids in $list with this config path, from qs list metadata only.
+pids_in() {
 	if [ "$have_jq" -eq 1 ]; then
 		printf '%s' "$list" | jq -r --arg p "$1" \
 			'.[]? | select(.config_path == $p) | .pid' 2>/dev/null || true
@@ -117,6 +136,11 @@ pids_of() {
 	fi
 }
 
+pids_of() {
+	query_list || true
+	pids_in "$1"
+}
+
 kill_path() {
 	for pid in $(pids_of "$1"); do
 		printf '%s\n' "stable: stopping $1 (pid $pid)"
@@ -140,6 +164,13 @@ shq() {
 # $1: config path of a shell that could not be restored.
 by_hand() {
 	printf '%s\n' "stable: not restored: $1; start it by hand with: $(shq "$qs") -p $(shq "$1") -d" >&2
+}
+restore_usable() {
+	# Errors of sh -n can quote the file, so they are dropped.
+	[ -f "$restore" ] && [ -r "$restore" ] && [ -s "$restore" ] && sh -n "$restore" >/dev/null 2>&1
+}
+not_restored() {
+	printf '%s\n' "stable: not restored: $1; check the command in $restore" >&2
 }
 launchable() {
 	[ -x "$1/scripts/run-shell.sh" ] && sh -n "$1/scripts/run-shell.sh"
@@ -196,6 +227,73 @@ start_root() {
 	fi
 	launched=1
 	printf '%s\n' "stable: started $r"
+}
+
+# True if any path in $foreign is in $list.
+foreign_listed() {
+	while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		[ -z "$(pids_in "$p")" ] || return 0
+	done <<EOF
+$foreign
+EOF
+	return 1
+}
+
+# Bring back the foreign shells in $foreign; sets started=1 if one is back.
+restore_foreign() {
+	if ! query_list; then
+		while IFS= read -r p; do
+			[ -z "$p" ] || printf '%s\n' "stable: not restored: $p; the running shells could not be listed, restore file not run: $restore" >&2
+		done <<EOF
+$foreign
+EOF
+		return 0
+	fi
+	running=0
+	missing=""
+	while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		if [ -n "$(pids_in "$p")" ]; then
+			running=1
+			printf '%s\n' "already running: $p"
+		else
+			missing="$missing$p$nl"
+		fi
+	done <<EOF
+$foreign
+EOF
+	if [ "$running" -eq 1 ]; then
+		# The restore command could double the running ones.
+		started=1
+	elif restore_usable && spawn sh "$restore"; then
+		if [ "$dry" -eq 1 ]; then
+			started=1
+			return 0
+		fi
+		# Clock deadline, so slow queries do not stretch the wait.
+		deadline=$(($(date +%s) + 10))
+		while [ "$(date +%s)" -lt "$deadline" ]; do
+			sleep 1
+			if query_list && foreign_listed; then
+				started=1
+				printf '%s\n' "stable: restored with $restore"
+				# Only those still not listed get reported below.
+				missing=""
+				while IFS= read -r p; do
+					[ -z "$p" ] || [ -n "$(pids_in "$p")" ] || missing="$missing$p$nl"
+				done <<EOF
+$foreign
+EOF
+				break
+			fi
+		done
+	fi
+	while IFS= read -r p; do
+		[ -z "$p" ] || not_restored "$p"
+	done <<EOF
+$missing
+EOF
 }
 
 if [ "$restart" -eq 1 ]; then
@@ -287,6 +385,16 @@ if [ -e "$record" ]; then
 	fi
 fi
 
+# Recorded shells that are not hyprqs (no root), one path per line.
+foreign=""
+while IFS="$tab" read -r path r; do
+	if [ -n "$path" ] && [ -z "$r" ]; then
+		foreign="$foreign$path$nl"
+	fi
+done <<EOF
+$entries
+EOF
+
 if [ -z "$entries" ] && [ -z "$stable_root" ]; then
 	printf '%s\n' "stable: nothing suspended and no stable checkout at \$HOME/.local/share/hyprqs/stable; dev shell left running" >&2
 	exit 1
@@ -302,6 +410,18 @@ if [ -n "$same_root" ] || [ -z "$entries" ]; then
 		printf '%s\n' "stable: cannot use the stop flag or lock of $stable_root in $runtime; dev shell left running" >&2
 		exit 1
 	fi
+fi
+if [ -n "$foreign" ] && ! query_list; then
+	printf '%s\n' "stable: cannot list the running shells; dev shell left running, record kept" >&2
+	exit 1
+fi
+if [ -n "$foreign" ] && ! restore_usable && ! foreign_listed; then
+	while IFS= read -r path; do
+		[ -z "$path" ] || printf 'stable: not a hyprqs shell: %s; restore file: %s; put the command that starts this shell in that file\n' "$path" "$restore" >&2
+	done <<EOF
+$foreign
+EOF
+	exit 1
 fi
 [ "$dry" -eq 1 ] || mkdir -p "$runtime"
 
@@ -343,15 +463,15 @@ fi
 started=0
 [ -z "$same_root" ] || started=1
 while IFS="$tab" read -r path r; do
-	[ -n "$path" ] || continue
-	if [ -n "$r" ] && [ "$path" = "$r/quickshell/shell.qml" ] && [ -f "$r/scripts/run-shell.sh" ]; then
+	[ -n "$path" ] && [ -n "$r" ] || continue
+	if [ "$path" = "$r/quickshell/shell.qml" ] && [ -f "$r/scripts/run-shell.sh" ]; then
 		[ "$r" != "$same_root" ] || continue
 		if start_root "$r"; then
 			started=1
 		else
 			by_hand "$path"
 		fi
-	elif [ -n "$r" ] && ! run rm -f "$runtime/stop-$(roothash "$r")"; then
+	elif ! run rm -f "$runtime/stop-$(roothash "$r")"; then
 		by_hand "$path"
 	else
 		printf '%s\n' "stable: relaunching $path"
@@ -364,6 +484,7 @@ while IFS="$tab" read -r path r; do
 done <<EOF
 $entries
 EOF
+[ -z "$foreign" ] || restore_foreign
 if [ "$started" -eq 0 ]; then
 	printf '%s\n' "stable: no shell could be started; record kept: $record" >&2
 	exit 1
